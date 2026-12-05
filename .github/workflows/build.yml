@@ -32,8 +32,8 @@ on:
       runner:
         description: 'Runner label'
         type: choice
-        options: [namespace-profile-linux-arm64-8x16, aurora-gcp-arm64, ubuntu-24.04-arm]
-        default: namespace-profile-linux-arm64-8x16
+        options: [ubuntu-24.04-arm, namespace-profile-linux-arm64-8x16, aurora-gcp-arm64]
+        default: ubuntu-24.04-arm
       label:
         description: 'Free-text tag for the run name (lane name)'
         type: string

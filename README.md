@@ -22,10 +22,12 @@ Inputs:
   release must match, because the overlay links that release's LLVM.
 - `extra`: kernel: extra make variables (`KEY=VALUE`); Mesa: extra meson
   options (`-Dname=value`).
-- `runner`: `namespace-profile-linux-arm64-8x16` (default), `aurora-gcp-arm64`
-  (32-core Axion; only once this workflow is on that runner group's allowlist)
-  or `ubuntu-24.04-arm` (GitHub-hosted; shares the organisation's 20-job hosted
-  limit with PR CI, so use it last).
+- `runner`: `ubuntu-24.04-arm` (default; GitHub-hosted, 4 vCPU, shares the
+  organisation's 20-job hosted limit with PR CI), `namespace-profile-linux-arm64-8x16`
+  (needs the Namespace app enabled for this repository) or `aurora-gcp-arm64`
+  (32-core Axion; needs this workflow on that runner group's allowlist). Until
+  those two are enabled, a kernel builds fastest through linux's
+  `kernel-release.yml` (`cloud-build.sh ... release`).
 - `label`: free text for the run name, such as your lane name.
 
 The kernel job uses the toolchain pins (LLVM, Rust, bindgen, pahole) from the
