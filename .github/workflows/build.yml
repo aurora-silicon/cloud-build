@@ -1,0 +1,273 @@
+# Build-only cloud builds for lanes: a kernel or a Mesa overlay from any ref
+# of an aurora-silicon repo, on arm64 cloud runners, as a workflow artifact.
+# Nothing is published, signed or pushed; the job has a read-only token and
+# no secrets. Dispatch with work/swarm/tools/cloud-build.sh (README.md).
+
+name: build
+
+on:
+  workflow_dispatch:
+    inputs:
+      target:
+        description: 'What to build'
+        type: choice
+        options: [kernel, mesa]
+        default: kernel
+      repo:
+        description: 'Source repository (owner/name); empty = aurora-silicon/linux or aurora-silicon/mesa'
+        type: string
+        default: ''
+      ref:
+        description: 'Commit SHA, branch or tag in that repository'
+        type: string
+        required: true
+      config:
+        description: 'kernel: "fleet" (aurora_defconfig + asahi.config) or make config targets, e.g. "defconfig asahi.config"; mesa: Fedora release (44 or 45)'
+        type: string
+        default: ''
+      extra:
+        description: 'kernel: extra make variables (KEY=VALUE ...); mesa: extra meson -D options'
+        type: string
+        default: ''
+      runner:
+        description: 'Runner label'
+        type: choice
+        options: [namespace-profile-linux-arm64-8x16, aurora-gcp-arm64, ubuntu-24.04-arm]
+        default: namespace-profile-linux-arm64-8x16
+      label:
+        description: 'Free-text tag for the run name (lane name)'
+        type: string
+        default: ''
+
+run-name: ${{ inputs.target }} ${{ inputs.repo }}@${{ inputs.ref }} ${{ inputs.label }}
+
+permissions:
+  contents: read
+
+env:
+  # Fleet toolchain defaults; a source tree that carries
+  # .github/workflows/kernel-release.yml overrides them with its own pins.
+  LLVM_VERSION: '22.1.6'
+  LLVM_SHA256: 'b67817634e8e1c2632dfc056af14d61b94f8e6502f4e557560eea227aa22ce37'
+  RUST_VERSION: '1.97.1'
+  BINDGEN_VERSION: '0.73.2'
+  PAHOLE_VERSION: 'v1.31'
+
+jobs:
+  kernel:
+    if: inputs.target == 'kernel'
+    runs-on: ${{ inputs.runner }}
+    timeout-minutes: 240
+    env:
+      SRC_REPO: ${{ inputs.repo != '' && inputs.repo || 'aurora-silicon/linux' }}
+      RUNNER_LABEL: ${{ inputs.runner }}
+    steps:
+      - name: Check the inputs
+        run: '[[ "$SRC_REPO" =~ ^aurora-silicon/[A-Za-z0-9._-]+$ ]] || { echo "::error::only aurora-silicon repositories"; exit 1; }'
+
+      - name: Check out the source
+        uses: actions/checkout@v4
+        with:
+          repository: ${{ env.SRC_REPO }}
+          ref: ${{ inputs.ref }}
+          path: src
+          fetch-depth: 1
+          persist-credentials: false
+
+      - name: Read the toolchain pins of this source
+        run: |
+          set -euo pipefail
+          wf=src/.github/workflows/kernel-release.yml
+          for k in LLVM_VERSION LLVM_SHA256 RUST_VERSION BINDGEN_VERSION PAHOLE_VERSION; do
+            v=$(sed -nE "s/^  $k: '([^']+)'.*/\1/p" "$wf" 2>/dev/null | head -1 || true)
+            if [[ -n "$v" && "$v" =~ ^[A-Za-z0-9._-]+$ ]]; then echo "$k=$v" >> "$GITHUB_ENV"; fi
+          done
+          echo "sha=$(git -C src rev-parse HEAD)" | tee -a "$GITHUB_ENV"
+
+      - name: Install build dependencies
+        if: inputs.runner != 'aurora-gcp-arm64'
+        run: |
+          sudo apt-get update -o Acquire::Retries=3
+          sudo apt-get install -y --no-install-recommends -o Acquire::Retries=3 \
+            bc bison flex libelf-dev libssl-dev libdw-dev zlib1g-dev cmake \
+            cpio kmod rsync zstd xz-utils python3 ccache
+
+      - name: Install Rust
+        run: |
+          set -euo pipefail
+          if ! command -v rustup >/dev/null; then
+            curl -fsSL https://sh.rustup.rs | sh -s -- -y --profile minimal --default-toolchain none
+            echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
+            export PATH="$HOME/.cargo/bin:$PATH"
+          fi
+          rustup toolchain install "$RUST_VERSION" --profile minimal -c rust-src
+          rustup default "$RUST_VERSION"
+
+      - name: Pick the toolchain and compiler cache
+        id: tc
+        run: |
+          set -euo pipefail
+          p="/var/lib/aurora-ci/toolchains/kernel-release-llvm${LLVM_VERSION}-${LLVM_SHA256}-bindgen${BINDGEN_VERSION}-pahole${PAHOLE_VERSION}"
+          if [[ -f "$p/.ready" ]]; then
+            echo "TC=$p" >> "$GITHUB_ENV"; echo persistent=true >> "$GITHUB_OUTPUT"
+            echo "CCACHE_DIR=/var/lib/aurora-ci/ccache" >> "$GITHUB_ENV"
+          else
+            echo "TC=$HOME/tc" >> "$GITHUB_ENV"
+            echo "CCACHE_DIR=$HOME/.ccache" >> "$GITHUB_ENV"
+          fi
+          echo "CCACHE_NAMESPACE=cloud-build-kernel" >> "$GITHUB_ENV"
+          echo "CCACHE_BASEDIR=$GITHUB_WORKSPACE/src" >> "$GITHUB_ENV"
+          echo "CCACHE_COMPILERCHECK=content" >> "$GITHUB_ENV"
+          echo "CCACHE_MAXSIZE=3G" >> "$GITHUB_ENV"
+
+      - name: Restore the toolchain cache
+        if: steps.tc.outputs.persistent != 'true'
+        id: tc-cache
+        uses: actions/cache@v4
+        with:
+          path: ~/tc
+          key: tc-${{ runner.arch }}-llvm${{ env.LLVM_VERSION }}-bindgen${{ env.BINDGEN_VERSION }}-pahole${{ env.PAHOLE_VERSION }}-1
+
+      - name: Restore the compiler cache
+        if: steps.tc.outputs.persistent != 'true'
+        uses: actions/cache@v4
+        with:
+          path: ~/.ccache
+          key: ccache-kernel-${{ runner.arch }}-${{ env.LLVM_VERSION }}-${{ github.run_id }}
+          restore-keys: ccache-kernel-${{ runner.arch }}-${{ env.LLVM_VERSION }}-
+
+      - name: Install LLVM, bindgen and pahole
+        if: steps.tc.outputs.persistent != 'true' && steps.tc-cache.outputs.cache-hit != 'true'
+        run: |
+          set -euo pipefail
+          tc="$TC"; scratch="$(mktemp -d "$RUNNER_TEMP/tc.XXXXXX")"
+          mkdir -p "$tc/llvm"
+          curl -fsSL --retry 3 -o "$scratch/llvm.tar.xz" \
+            "https://github.com/llvm/llvm-project/releases/download/llvmorg-$LLVM_VERSION/LLVM-$LLVM_VERSION-Linux-ARM64.tar.xz"
+          printf '%s  %s\n' "$LLVM_SHA256" "$scratch/llvm.tar.xz" | sha256sum -c -
+          tar -xJf "$scratch/llvm.tar.xz" -C "$tc/llvm" --strip-components=1 --wildcards \
+            '*/bin/clang' '*/bin/clang++' '*/bin/clang-[0-9]*' '*/bin/ld.lld' '*/bin/lld' \
+            '*/bin/llvm-'{ar,config,link,nm,objcopy,objdump,readelf,readobj,strip} \
+            '*/lib/libclang.so*' '*/lib/clang/*'
+          rm "$scratch/llvm.tar.xz"
+          git clone -q --depth 1 -b "$PAHOLE_VERSION" --recurse-submodules --shallow-submodules \
+            https://git.kernel.org/pub/scm/devel/pahole/pahole.git "$scratch/pahole"
+          cmake -S "$scratch/pahole" -B "$scratch/pahole/build" -DCMAKE_INSTALL_PREFIX="$tc/pahole" \
+            -D__LIB=lib -DCMAKE_BUILD_TYPE=Release
+          make -C "$scratch/pahole/build" -j"$(nproc)" install
+          LIBCLANG_PATH="$tc/llvm/lib" cargo install --locked --root "$tc/bindgen" bindgen-cli --version "$BINDGEN_VERSION"
+          touch "$tc/.ready"; rm -rf "$scratch"
+
+      - name: Build
+        env:
+          CONFIG: ${{ inputs.config }}
+          EXTRA: ${{ inputs.extra }}
+        run: |
+          set -euo pipefail
+          export PATH="$TC/llvm/bin:$TC/pahole/bin:$TC/bindgen/bin:$PATH"
+          export LD_LIBRARY_PATH="$TC/pahole/lib:$TC/llvm/lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
+          export LIBCLANG_PATH="$TC/llvm/lib"
+          export ARCH=arm64 LLVM=1 KBUILD_BUILD_USER=aurora KBUILD_BUILD_HOST=cloud-build
+          export KBUILD_BUILD_TIMESTAMP="$(git -C src log -1 --format=%cD HEAD)"
+          # Validate the free-text inputs: config targets and KEY=VALUE make variables only.
+          [[ -z "$CONFIG" || "$CONFIG" == fleet ]] && CONFIG="aurora_defconfig asahi.config"
+          read -ra cfg <<< "$CONFIG"; read -ra vars <<< "$EXTRA"
+          for c in "${cfg[@]}"; do [[ "$c" =~ ^[A-Za-z0-9_.+-]+$ ]] || { echo "::error::bad config target $c"; exit 1; }; done
+          for v in "${vars[@]}"; do [[ "$v" =~ ^[A-Z][A-Z0-9_]*=[A-Za-z0-9_.+:/=,-]*$ ]] || { echo "::error::bad make variable $v"; exit 1; }; done
+          O="$RUNNER_TEMP/out"; D="$RUNNER_TEMP/dist"; mkdir -p "$O" "$D"
+          mk() { make -C src O="$O" CC="ccache clang" -j"$(nproc)" "${vars[@]}" "$@"; }
+          { clang --version | head -1; rustc --version; bindgen --version; pahole --version; } | tee "$D/toolchain.txt"
+          mk "${cfg[@]}"
+          mk olddefconfig
+          t0=$SECONDS
+          mk Image.gz modules dtbs
+          echo "compile: $((SECONDS - t0)) s on $(nproc) CPUs"
+          KREL=$(cat "$O/include/config/kernel.release")
+          M="$RUNNER_TEMP/mods"; rm -rf "$M"
+          mk INSTALL_MOD_PATH="$M" INSTALL_MOD_STRIP=1 modules_install
+          rm -f "$M/lib/modules/$KREL/build" "$M/lib/modules/$KREL/source"
+          cp "$O/arch/arm64/boot/Image.gz" "$D/Image-$KREL.gz"
+          cp "$O/.config" "$D/config-$KREL"; cp "$O/System.map" "$D/System.map-$KREL"
+          cp "$O/Module.symvers" "$D/Module.symvers-$KREL"
+          tar --zstd -C "$M" -cf "$D/modules-$KREL.tar.zst" "lib/modules/$KREL"
+          tar --zstd -C "$O/arch/arm64/boot/dts" -cf "$D/dtbs-$KREL.tar.zst" $(cd "$O/arch/arm64/boot/dts" && find . -name '*.dtb' | sort)
+          {
+            echo "repo=$SRC_REPO"
+            echo "sha=$sha"; echo "kernelrelease=$KREL"; echo "config=$CONFIG"; echo "extra=$EXTRA"
+            echo "runner=$RUNNER_LABEL ($(nproc) CPUs)"; echo "run=$GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID"
+          } > "$D/build-info.txt"
+          (cd "$D" && sha256sum -- * > SHA256SUMS)
+          cat "$D/build-info.txt"; ls -l "$D"; ccache -s | head -20 || true
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: kernel-${{ env.sha }}-${{ github.run_id }}
+          path: ${{ runner.temp }}/dist/
+          retention-days: 7
+          compression-level: 0
+
+  mesa:
+    if: inputs.target == 'mesa'
+    runs-on: ${{ inputs.runner }}
+    timeout-minutes: 120
+    container: registry.fedoraproject.org/fedora:${{ inputs.config == '45' && '45' || '44' }}
+    env:
+      SRC_REPO: ${{ inputs.repo != '' && inputs.repo || 'aurora-silicon/mesa' }}
+      RUNNER_LABEL: ${{ inputs.runner }}
+    steps:
+      - name: Check the inputs
+        run: '[[ "$SRC_REPO" =~ ^aurora-silicon/[A-Za-z0-9._-]+$ ]] || { echo "::error::only aurora-silicon repositories"; exit 1; }'
+        shell: bash
+
+      - name: Install build dependencies
+        run: |
+          dnf -y install dnf-plugins-core git ccache clang libglvnd-egl zstd tar
+          dnf -y builddep mesa
+
+      - name: Check out the source
+        uses: actions/checkout@v4
+        with:
+          repository: ${{ env.SRC_REPO }}
+          ref: ${{ inputs.ref }}
+          path: src
+          fetch-depth: 1
+          persist-credentials: false
+
+      - name: Restore the compiler cache
+        uses: actions/cache@v4
+        with:
+          path: ~/.cache/ccache
+          key: ccache-mesa-fc${{ inputs.config == '45' && '45' || '44' }}-${{ runner.arch }}-${{ github.run_id }}
+          restore-keys: ccache-mesa-fc${{ inputs.config == '45' && '45' || '44' }}-${{ runner.arch }}-
+
+      - name: Build the overlay
+        env:
+          EXTRA: ${{ inputs.extra }}
+          REL: ${{ inputs.config == '45' && '45' || '44' }}
+        run: |
+          set -euo pipefail
+          git config --global --add safe.directory "$PWD/src"
+          sha=$(git -C src rev-parse HEAD); echo "sha=$sha" >> "$GITHUB_ENV"
+          read -ra opts <<< "$EXTRA"
+          for o in "${opts[@]}"; do [[ "$o" =~ ^-D[A-Za-z0-9_-]+=[A-Za-z0-9_.,/+-]*$ ]] || { echo "::error::bad meson option $o"; exit 1; }; done
+          export CC="ccache clang" CXX="ccache clang++" CCACHE_BASEDIR="$PWD/src" CCACHE_COMPILERCHECK=content CCACHE_MAXSIZE=2G
+          meson setup build src --prefix=/usr --libdir=/usr/lib64 --sysconfdir=/etc --buildtype=release \
+            -Db_ndebug=true -Dgallium-drivers=asahi -Dvulkan-drivers=asahi -Dplatforms=wayland,x11 "${opts[@]}"
+          t0=$SECONDS; meson compile -C build; echo "compile: $((SECONDS - t0)) s on $(nproc) CPUs"
+          DESTDIR="$PWD/stage" meson install -C build --no-rebuild
+          D="$PWD/dist"; mkdir -p "$D"; name="mesa-overlay-${sha:0:12}-fc$REL-aarch64"
+          tar --zstd -C stage -cf "$D/$name.tar.zst" .
+          {
+            echo "repo=$SRC_REPO"; echo "sha=$sha"
+            echo "fedora=$REL"; echo "llvm=$(llvm-config --version 2>/dev/null || true)"; echo "extra=$EXTRA"
+            echo "runner=$RUNNER_LABEL ($(nproc) CPUs)"; echo "run=$GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID"
+            echo "use: tar -C <dir> -xf $name.tar.zst; LD_LIBRARY_PATH=<dir>/usr/lib64 LIBGL_DRIVERS_PATH=<dir>/usr/lib64/dri VK_DRIVER_FILES=<dir>/usr/share/vulkan/icd.d/asahi_icd.aarch64.json"
+          } > "$D/build-info.txt"
+          (cd "$D" && sha256sum -- * > SHA256SUMS); cat "$D/build-info.txt"; ls -l "$D"; ccache -s || true
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: mesa-${{ env.sha }}-${{ github.run_id }}
+          path: dist/
+          retention-days: 7
+          compression-level: 0
