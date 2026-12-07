@@ -258,10 +258,12 @@ jobs:
           D="$PWD/dist"; mkdir -p "$D"; name="mesa-overlay-${sha:0:12}-fc$REL-aarch64"
           tar --zstd -C stage -cf "$D/$name.tar.zst" .
           {
+            icd=aurora_icd.aarch64.json
+            [[ -f "stage/usr/share/vulkan/icd.d/$icd" ]] || icd=asahi_icd.aarch64.json
             echo "repo=$SRC_REPO"; echo "sha=$sha"
             echo "fedora=$REL"; echo "llvm=$(llvm-config --version 2>/dev/null || true)"; echo "extra=$EXTRA"
             echo "runner=$RUNNER_LABEL ($(nproc) CPUs)"; echo "run=$GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID"
-            echo "use: tar -C <dir> -xf $name.tar.zst; LD_LIBRARY_PATH=<dir>/usr/lib64 LIBGL_DRIVERS_PATH=<dir>/usr/lib64/dri VK_DRIVER_FILES=<dir>/usr/share/vulkan/icd.d/asahi_icd.aarch64.json"
+            echo "use: tar -C <dir> -xf $name.tar.zst; LD_LIBRARY_PATH=<dir>/usr/lib64 LIBGL_DRIVERS_PATH=<dir>/usr/lib64/dri VK_DRIVER_FILES=<dir>/usr/share/vulkan/icd.d/$icd"
           } > "$D/build-info.txt"
           (cd "$D" && sha256sum -- * > SHA256SUMS); cat "$D/build-info.txt"; ls -l "$D"; ccache -s || true
 
