@@ -10,7 +10,7 @@ a read-only token.
 | target | default source | output |
 | --- | --- | --- |
 | `kernel` | `aurora-silicon/linux` | `Image-<krel>.gz`, `modules-<krel>.tar.zst`, `dtbs-<krel>.tar.zst`, `config-`, `System.map-`, `Module.symvers-`, `build-info.txt`, `SHA256SUMS` |
-| `mesa` | `aurora-silicon/mesa` | `mesa-overlay-<sha12>-fc<44\|45>-aarch64.tar.zst` (asahi Gallium + Vulkan, `/usr` prefix, release, `b_ndebug=true`), `build-info.txt`, `SHA256SUMS` |
+| `mesa` | `aurora-silicon/mesa` | `mesa-overlay-<sha12>-fc<44\|45>-aarch64.tar.zst` (Aurora AGX Gallium + Borealis Vulkan, `/usr` prefix, release, `b_ndebug=true`), `build-info.txt`, `SHA256SUMS` |
 
 Inputs:
 
