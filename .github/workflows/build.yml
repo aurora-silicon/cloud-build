@@ -150,8 +150,16 @@ jobs:
             '*/bin/llvm-'{ar,config,link,nm,objcopy,objdump,readelf,readobj,strip} \
             '*/lib/libclang.so*' '*/lib/clang/*'
           rm "$scratch/llvm.tar.xz"
-          git clone -q --depth 1 -b "$PAHOLE_VERSION" --recurse-submodules --shallow-submodules \
-            https://git.kernel.org/pub/scm/devel/pahole/pahole.git "$scratch/pahole"
+          for url in \
+            https://git.kernel.org/pub/scm/devel/pahole/pahole.git \
+            https://github.com/acmel/dwarves.git; do
+            rm -rf -- "$scratch/pahole"
+            if timeout 90 git clone -q --depth 1 -b "$PAHOLE_VERSION" --recurse-submodules --shallow-submodules \
+              "$url" "$scratch/pahole"; then
+              break
+            fi
+          done
+          test -d "$scratch/pahole/.git"
           cmake -S "$scratch/pahole" -B "$scratch/pahole/build" -DCMAKE_INSTALL_PREFIX="$tc/pahole" \
             -D__LIB=lib -DCMAKE_BUILD_TYPE=Release
           make -C "$scratch/pahole/build" -j"$(nproc)" install
@@ -249,18 +257,42 @@ jobs:
           git config --global --add safe.directory "$PWD/src"
           sha=$(git -C src rev-parse HEAD); echo "sha=$sha" >> "$GITHUB_ENV"
           read -ra opts <<< "$EXTRA"
-          for o in "${opts[@]}"; do [[ "$o" =~ ^-D[A-Za-z0-9_-]+=[A-Za-z0-9_.,/+-]*$ ]] || { echo "::error::bad meson option $o"; exit 1; }; done
+          for o in "${opts[@]}"; do
+            [[ "$o" =~ ^-D[A-Za-z0-9_-]+=[A-Za-z0-9_.,/+-]*$ ]] || { echo "::error::bad meson option $o"; exit 1; }
+            case "${o%%=*}" in
+              -Dprefix|-Dlibdir|-Dsysconfdir|-Dbuildtype|-Dgallium-drivers|-Dvulkan-drivers|-Dplatforms)
+                echo "::error::overlay build sets ${o%%=*}"
+                exit 1
+                ;;
+            esac
+          done
+          drv=asahi
+          awk "/^  'gallium-drivers',/,/^  description/" src/meson.options | grep -q "'aurora'" && drv=aurora
           export CC="ccache clang" CXX="ccache clang++" CCACHE_BASEDIR="$PWD/src" CCACHE_COMPILERCHECK=content CCACHE_MAXSIZE=2G
           meson setup build src --prefix=/usr --libdir=/usr/lib64 --sysconfdir=/etc --buildtype=release \
-            -Db_ndebug=true -Dgallium-drivers=asahi -Dvulkan-drivers=asahi -Dplatforms=wayland,x11 "${opts[@]}"
+            -Db_ndebug=true -Dgallium-drivers=$drv -Dvulkan-drivers=$drv -Dplatforms=wayland,x11 "${opts[@]}"
           t0=$SECONDS; meson compile -C build; echo "compile: $((SECONDS - t0)) s on $(nproc) CPUs"
           DESTDIR="$PWD/stage" meson install -C build --no-rebuild
+          # Make Vulkan ICD manifests relocatable so VK_DRIVER_FILES=<dir>/usr/share/vulkan/icd.d/<icd>
+          # loads the overlay's libvulkan_*.so instead of the system /usr/lib64/ library.
+          python3 - <<'PY'
+          import glob, json, os
+          for p in sorted(glob.glob("stage/usr/share/vulkan/icd.d/*_icd.*.json")):
+              with open(p) as f:
+                  data = json.load(f)
+              lp = data.get("ICD", {}).get("library_path", "")
+              if lp.startswith("/usr/lib64/"):
+                  data["ICD"]["library_path"] = "../../../lib64/" + os.path.basename(lp)
+                  with open(p, "w") as f:
+                      json.dump(data, f, indent=4, sort_keys=True)
+                      f.write("\n")
+          PY
           D="$PWD/dist"; mkdir -p "$D"; name="mesa-overlay-${sha:0:12}-fc$REL-aarch64"
           tar --zstd -C stage -cf "$D/$name.tar.zst" .
           {
             icd=aurora_icd.aarch64.json
             [[ -f "stage/usr/share/vulkan/icd.d/$icd" ]] || icd=asahi_icd.aarch64.json
-            echo "repo=$SRC_REPO"; echo "sha=$sha"
+            echo "repo=$SRC_REPO"; echo "sha=$sha"; echo "drivers=$drv"
             echo "fedora=$REL"; echo "llvm=$(llvm-config --version 2>/dev/null || true)"; echo "extra=$EXTRA"
             echo "runner=$RUNNER_LABEL ($(nproc) CPUs)"; echo "run=$GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID"
             echo "use: tar -C <dir> -xf $name.tar.zst; LD_LIBRARY_PATH=<dir>/usr/lib64 LIBGL_DRIVERS_PATH=<dir>/usr/lib64/dri VK_DRIVER_FILES=<dir>/usr/share/vulkan/icd.d/$icd"

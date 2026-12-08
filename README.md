@@ -36,7 +36,7 @@ this workflow when the tree has none.
 
 For the release build of the fleet configuration (with the QEMU module smoke
 test), use `linux`'s own `kernel-release.yml` with `publish=none`;
-`cloud-build.sh` does that with `--release`.
+`cloud-build.sh` does that with the `release` target.
 
 ## From the buildbox
 
