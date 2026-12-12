@@ -11,7 +11,7 @@ on:
       target:
         description: 'What to build'
         type: choice
-        options: [kernel, mesa]
+        options: [kernel, mesa, gpubench]
         default: kernel
       repo:
         description: 'Source repository (owner/name); empty = aurora-silicon/linux or aurora-silicon/mesa'
@@ -305,3 +305,32 @@ jobs:
           path: dist/
           retention-days: 7
           compression-level: 0
+
+  gpubench:
+    if: inputs.target == 'gpubench'
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          repository: aurora-silicon/gpubench
+          ref: ${{ inputs.ref }}
+          persist-credentials: false
+          path: src
+      - name: Build the Linux executors
+        run: |
+          set -euo pipefail
+          sudo apt-get update
+          sudo apt-get install -y cmake ninja-build pkg-config libepoxy-dev libegl1-mesa-dev libvulkan-dev glslang-tools
+          cmake -S src -B build -G Ninja -DCMAKE_BUILD_TYPE=Release -DGB_BUILD_GL=ON -DBUILD_TESTING=OFF
+          cmake --build build --target gpubench-vk gpubench-gl gpubench-rt-vk suite_sha
+          git -C src rev-parse HEAD > build/bin/revision
+          tar czf executors.tar.gz -C build bin -C "$PWD/src" tools suite/plan.txt suite/plan-games.txt rt/plan.txt
+          sha256sum executors.tar.gz > SHA256SUMS
+      - uses: actions/upload-artifact@v4
+        with:
+          name: gpubench-linux-arm64
+          path: |
+            executors.tar.gz
+            SHA256SUMS
+          retention-days: 7
