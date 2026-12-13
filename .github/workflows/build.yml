@@ -32,7 +32,7 @@ on:
       runner:
         description: 'Runner label'
         type: choice
-        options: [ubuntu-24.04-arm, namespace-profile-linux-arm64-8x16, aurora-gcp-arm64]
+        options: [ubuntu-24.04-arm, namespace-profile-linux-arm64-8x16]
         default: ubuntu-24.04-arm
       label:
         description: 'Free-text tag for the run name (lane name)'
@@ -56,14 +56,19 @@ env:
 jobs:
   kernel:
     if: inputs.target == 'kernel'
-    runs-on: ${{ inputs.runner }}
+    runs-on: ${{ inputs.runner == 'namespace-profile-linux-arm64-8x16' && 'namespace-profile-linux-arm64-8x16' || 'ubuntu-24.04-arm' }}
     timeout-minutes: 240
     env:
       SRC_REPO: ${{ inputs.repo != '' && inputs.repo || 'aurora-silicon/linux' }}
       RUNNER_LABEL: ${{ inputs.runner }}
     steps:
       - name: Check the inputs
-        run: '[[ "$SRC_REPO" =~ ^aurora-silicon/[A-Za-z0-9._-]+$ ]] || { echo "::error::only aurora-silicon repositories"; exit 1; }'
+        run: |
+          case "$RUNNER_LABEL" in
+            ubuntu-24.04-arm|namespace-profile-linux-arm64-8x16) ;;
+            *) echo "::error::unsupported Arm64 runner"; exit 1 ;;
+          esac
+          [[ "$SRC_REPO" =~ ^aurora-silicon/[A-Za-z0-9._-]+$ ]] || { echo "::error::only aurora-silicon repositories"; exit 1; }
 
       - name: Check out the source
         uses: actions/checkout@v4
@@ -85,7 +90,6 @@ jobs:
           echo "sha=$(git -C src rev-parse HEAD)" | tee -a "$GITHUB_ENV"
 
       - name: Install build dependencies
-        if: inputs.runner != 'aurora-gcp-arm64'
         run: |
           sudo apt-get update -o Acquire::Retries=3
           sudo apt-get install -y --no-install-recommends -o Acquire::Retries=3 \
@@ -104,40 +108,31 @@ jobs:
           rustup default "$RUST_VERSION"
 
       - name: Pick the toolchain and compiler cache
-        id: tc
         run: |
           set -euo pipefail
-          p="/var/lib/aurora-ci/toolchains/kernel-release-llvm${LLVM_VERSION}-${LLVM_SHA256}-bindgen${BINDGEN_VERSION}-pahole${PAHOLE_VERSION}"
-          if [[ -f "$p/.ready" ]]; then
-            echo "TC=$p" >> "$GITHUB_ENV"; echo persistent=true >> "$GITHUB_OUTPUT"
-            echo "CCACHE_DIR=/var/lib/aurora-ci/ccache" >> "$GITHUB_ENV"
-          else
-            echo "TC=$HOME/tc" >> "$GITHUB_ENV"
-            echo "CCACHE_DIR=$HOME/.ccache" >> "$GITHUB_ENV"
-          fi
+          echo "TC=$HOME/tc" >> "$GITHUB_ENV"
+          echo "CCACHE_DIR=$HOME/.ccache" >> "$GITHUB_ENV"
           echo "CCACHE_NAMESPACE=cloud-build-kernel" >> "$GITHUB_ENV"
           echo "CCACHE_BASEDIR=$GITHUB_WORKSPACE/src" >> "$GITHUB_ENV"
           echo "CCACHE_COMPILERCHECK=content" >> "$GITHUB_ENV"
           echo "CCACHE_MAXSIZE=3G" >> "$GITHUB_ENV"
 
       - name: Restore the toolchain cache
-        if: steps.tc.outputs.persistent != 'true'
         id: tc-cache
-        uses: actions/cache@v4
+        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830
         with:
           path: ~/tc
-          key: tc-${{ runner.arch }}-llvm${{ env.LLVM_VERSION }}-bindgen${{ env.BINDGEN_VERSION }}-pahole${{ env.PAHOLE_VERSION }}-1
+          key: tc-${{ runner.arch }}-llvm${{ env.LLVM_VERSION }}-${{ env.LLVM_SHA256 }}-bindgen${{ env.BINDGEN_VERSION }}-pahole${{ env.PAHOLE_VERSION }}-1
 
       - name: Restore the compiler cache
-        if: steps.tc.outputs.persistent != 'true'
-        uses: actions/cache@v4
+        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830
         with:
           path: ~/.ccache
           key: ccache-kernel-${{ runner.arch }}-${{ env.LLVM_VERSION }}-${{ github.run_id }}
           restore-keys: ccache-kernel-${{ runner.arch }}-${{ env.LLVM_VERSION }}-
 
       - name: Install LLVM, bindgen and pahole
-        if: steps.tc.outputs.persistent != 'true' && steps.tc-cache.outputs.cache-hit != 'true'
+        if: steps.tc-cache.outputs.cache-hit != 'true'
         run: |
           set -euo pipefail
           tc="$TC"; scratch="$(mktemp -d "$RUNNER_TEMP/tc.XXXXXX")"
@@ -216,7 +211,7 @@ jobs:
 
   mesa:
     if: inputs.target == 'mesa'
-    runs-on: ${{ inputs.runner }}
+    runs-on: ${{ inputs.runner == 'namespace-profile-linux-arm64-8x16' && 'namespace-profile-linux-arm64-8x16' || 'ubuntu-24.04-arm' }}
     timeout-minutes: 120
     container: registry.fedoraproject.org/fedora:${{ inputs.config == '45' && '45' || '44' }}
     env:
@@ -224,7 +219,12 @@ jobs:
       RUNNER_LABEL: ${{ inputs.runner }}
     steps:
       - name: Check the inputs
-        run: '[[ "$SRC_REPO" =~ ^aurora-silicon/[A-Za-z0-9._-]+$ ]] || { echo "::error::only aurora-silicon repositories"; exit 1; }'
+        run: |
+          case "$RUNNER_LABEL" in
+            ubuntu-24.04-arm|namespace-profile-linux-arm64-8x16) ;;
+            *) echo "::error::unsupported Arm64 runner"; exit 1 ;;
+          esac
+          [[ "$SRC_REPO" =~ ^aurora-silicon/[A-Za-z0-9._-]+$ ]] || { echo "::error::only aurora-silicon repositories"; exit 1; }
         shell: bash
 
       - name: Install build dependencies
@@ -242,7 +242,7 @@ jobs:
           persist-credentials: false
 
       - name: Restore the compiler cache
-        uses: actions/cache@v4
+        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830
         with:
           path: ~/.cache/ccache
           key: ccache-mesa-fc${{ inputs.config == '45' && '45' || '44' }}-${{ runner.arch }}-${{ github.run_id }}
