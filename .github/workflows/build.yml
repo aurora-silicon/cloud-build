@@ -56,7 +56,7 @@ env:
 jobs:
   kernel:
     if: inputs.target == 'kernel'
-    runs-on: ${{ inputs.runner == 'namespace-profile-linux-arm64-8x16' && 'namespace-profile-linux-arm64-8x16' || 'ubuntu-24.04-arm' }}
+    runs-on: ${{ vars.AURORA_NAMESPACE_CI == 'on' && inputs.runner == 'namespace-profile-linux-arm64-8x16' && 'namespace-profile-linux-arm64-8x16' || 'ubuntu-24.04-arm' }}
     timeout-minutes: 240
     env:
       SRC_REPO: ${{ inputs.repo != '' && inputs.repo || 'aurora-silicon/linux' }}
@@ -211,7 +211,7 @@ jobs:
 
   mesa:
     if: inputs.target == 'mesa'
-    runs-on: ${{ inputs.runner == 'namespace-profile-linux-arm64-8x16' && 'namespace-profile-linux-arm64-8x16' || 'ubuntu-24.04-arm' }}
+    runs-on: ${{ vars.AURORA_NAMESPACE_CI == 'on' && inputs.runner == 'namespace-profile-linux-arm64-8x16' && 'namespace-profile-linux-arm64-8x16' || 'ubuntu-24.04-arm' }}
     timeout-minutes: 120
     container: registry.fedoraproject.org/fedora:${{ inputs.config == '45' && '45' || '44' }}
     env:
