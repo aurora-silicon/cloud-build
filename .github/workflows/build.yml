@@ -89,6 +89,34 @@ jobs:
           done
           echo "sha=$(git -C src rev-parse HEAD)" | tee -a "$GITHUB_ENV"
 
+      # Builds of all commits share this cache. Only commits of the source
+      # repository add to it.
+      - name: Check that the commit is on a branch of the source repository
+        id: origin
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          SOURCE: ${{ env.SRC_REPO }}
+          TRUNK: main
+        run: |
+          set -euo pipefail
+          commit=$(git -c safe.directory='*' -C src rev-parse HEAD) python3 - <<'PY' | tee -a "$GITHUB_OUTPUT"
+          import json, os, sys, urllib.request
+          def api(path):
+              request = urllib.request.Request(
+                  f"{os.environ['GITHUB_API_URL']}/repos/{os.environ['SOURCE']}/{path}",
+                  headers={"Authorization": "Bearer " + os.environ["GH_TOKEN"]})
+              with urllib.request.urlopen(request, timeout=30) as reply:
+                  return json.load(reply)
+          commit, own = os.environ["commit"], False
+          try:
+              own = bool(api(f"commits/{commit}/branches-where-head")) or api(
+                  f"compare/{os.environ['TRUNK']}...{commit}?per_page=1")["status"] in ("behind", "identical")
+          except (OSError, ValueError, KeyError) as error:
+              print(f"Not saving the compiler cache: {error}", file=sys.stderr)
+          print("own=" + str(own).lower())
+          PY
+
       - name: Install build dependencies
         run: |
           sudo apt-get update -o Acquire::Retries=3
@@ -119,13 +147,14 @@ jobs:
 
       - name: Restore the toolchain cache
         id: tc-cache
-        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830
+        uses: actions/cache/restore@0057852bfaa89a56745cba8c7296529d2fc39830
         with:
           path: ~/tc
           key: tc-${{ runner.arch }}-llvm${{ env.LLVM_VERSION }}-${{ env.LLVM_SHA256 }}-bindgen${{ env.BINDGEN_VERSION }}-pahole${{ env.PAHOLE_VERSION }}-1
 
       - name: Restore the compiler cache
-        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830
+        id: objects
+        uses: actions/cache/restore@0057852bfaa89a56745cba8c7296529d2fc39830
         with:
           path: ~/.ccache
           key: ccache-kernel-${{ runner.arch }}-${{ env.LLVM_VERSION }}-${{ github.run_id }}
@@ -160,6 +189,14 @@ jobs:
           make -C "$scratch/pahole/build" -j"$(nproc)" install
           LIBCLANG_PATH="$tc/llvm/lib" cargo install --locked --root "$tc/bindgen" bindgen-cli --version "$BINDGEN_VERSION"
           touch "$tc/.ready"; rm -rf "$scratch"
+
+      # Before the build, so the saved tree is the one installed above.
+      - name: Save the toolchain cache
+        if: steps.tc-cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@0057852bfaa89a56745cba8c7296529d2fc39830
+        with:
+          path: ~/tc
+          key: ${{ steps.tc-cache.outputs.cache-primary-key }}
 
       - name: Build
         env:
@@ -202,6 +239,13 @@ jobs:
           (cd "$D" && sha256sum -- * > SHA256SUMS)
           cat "$D/build-info.txt"; ls -l "$D"; ccache -s | head -20 || true
 
+      - name: Save the compiler cache
+        if: steps.origin.outputs.own == 'true'
+        uses: actions/cache/save@0057852bfaa89a56745cba8c7296529d2fc39830
+        with:
+          path: ~/.ccache
+          key: ${{ steps.objects.outputs.cache-primary-key }}
+
       - uses: actions/upload-artifact@v4
         with:
           name: kernel-${{ env.sha }}-${{ github.run_id }}
@@ -241,8 +285,37 @@ jobs:
           fetch-depth: 1
           persist-credentials: false
 
+      # Builds of all commits share this cache. Only commits of the source
+      # repository add to it.
+      - name: Check that the commit is on a branch of the source repository
+        id: origin
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          SOURCE: ${{ env.SRC_REPO }}
+          TRUNK: aurora-wip
+        run: |
+          set -euo pipefail
+          commit=$(git -c safe.directory='*' -C src rev-parse HEAD) python3 - <<'PY' | tee -a "$GITHUB_OUTPUT"
+          import json, os, sys, urllib.request
+          def api(path):
+              request = urllib.request.Request(
+                  f"{os.environ['GITHUB_API_URL']}/repos/{os.environ['SOURCE']}/{path}",
+                  headers={"Authorization": "Bearer " + os.environ["GH_TOKEN"]})
+              with urllib.request.urlopen(request, timeout=30) as reply:
+                  return json.load(reply)
+          commit, own = os.environ["commit"], False
+          try:
+              own = bool(api(f"commits/{commit}/branches-where-head")) or api(
+                  f"compare/{os.environ['TRUNK']}...{commit}?per_page=1")["status"] in ("behind", "identical")
+          except (OSError, ValueError, KeyError) as error:
+              print(f"Not saving the compiler cache: {error}", file=sys.stderr)
+          print("own=" + str(own).lower())
+          PY
+
       - name: Restore the compiler cache
-        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830
+        id: objects
+        uses: actions/cache/restore@0057852bfaa89a56745cba8c7296529d2fc39830
         with:
           path: ~/.cache/ccache
           key: ccache-mesa-fc${{ inputs.config == '45' && '45' || '44' }}-${{ runner.arch }}-${{ github.run_id }}
@@ -298,6 +371,13 @@ jobs:
             echo "use: tar -C <dir> -xf $name.tar.zst; LD_LIBRARY_PATH=<dir>/usr/lib64 LIBGL_DRIVERS_PATH=<dir>/usr/lib64/dri VK_DRIVER_FILES=<dir>/usr/share/vulkan/icd.d/$icd"
           } > "$D/build-info.txt"
           (cd "$D" && sha256sum -- * > SHA256SUMS); cat "$D/build-info.txt"; ls -l "$D"; ccache -s || true
+
+      - name: Save the compiler cache
+        if: steps.origin.outputs.own == 'true'
+        uses: actions/cache/save@0057852bfaa89a56745cba8c7296529d2fc39830
+        with:
+          path: ~/.cache/ccache
+          key: ${{ steps.objects.outputs.cache-primary-key }}
 
       - uses: actions/upload-artifact@v4
         with:
