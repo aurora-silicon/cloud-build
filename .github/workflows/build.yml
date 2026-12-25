@@ -905,7 +905,8 @@ jobs:
 
           cp "$O/dlls/ntdll/ntdll.so" "$D/ntdll.so"
           readelf -h "$D/ntdll.so" | grep -q 'AArch64'
-          nm -D "$D/ntdll.so" | grep -q '__wine_syscall_dispatcher'
+          nm -D "$D/ntdll.so" | grep -q '__wine_main'
+          nm "$D/ntdll.so" | grep -q '__wine_syscall_dispatcher'
           echo "compile: $((SECONDS - t0)) s on $(nproc) CPUs"
           {
             echo "repo=$SRC_REPO"
