@@ -569,6 +569,7 @@ jobs:
               -DCMAKE_CXX_COMPILER=/usr/bin/clang++-20 \
               -DCMAKE_C_COMPILER_LAUNCHER=ccache \
               -DCMAKE_CXX_COMPILER_LAUNCHER=ccache \
+              -DCMAKE_CXX_SCAN_FOR_MODULES=OFF \
               -DENABLE_LTO=False \
               -DENABLE_ASSERTIONS=True \
               -DENABLE_VIXL_DISASSEMBLER=True \
