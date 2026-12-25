@@ -572,14 +572,16 @@ jobs:
               -DENABLE_LTO=False \
               -DENABLE_ASSERTIONS=True \
               -DENABLE_VIXL_DISASSEMBLER=True \
+              -DBUILD_FEXCONFIG=False \
               -DBUILD_TESTING=True \
               -DBUILD_FEX_LINUX_TESTS=False \
               -DBUILD_THUNKS=False \
               -DTUNE_ARCH=generic \
               -DTUNE_CPU=none \
               ${opts[@]+"${opts[@]}"}
-            cmake --build "$O/test" -j"$(nproc)" --target FEXServer
-            cmake --build "$O/test" -j"$(nproc)" --target api_tests fexcore_apitests 2>&1 | tee "$D/test-output.txt"
+            cmake --build "$O/test" -j"$(nproc)"
+            ctest --test-dir "$O/test" --output-on-failure --timeout 302 -j"$(nproc)" \
+              -R '\.(APITest|FEXCore_Tests)$' 2>&1 | tee "$D/test-output.txt"
           fi
 
           echo "compile: $((SECONDS - t0)) s on $(nproc) CPUs"
