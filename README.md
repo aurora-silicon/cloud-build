@@ -11,6 +11,7 @@ a read-only token.
 | --- | --- | --- |
 | `kernel` | `aurora-silicon/linux` | `Image-<krel>.gz`, `modules-<krel>.tar.zst`, `dtbs-<krel>.tar.zst`, `config-`, `System.map-`, `Module.symvers-`, `build-info.txt`, `SHA256SUMS` |
 | `mesa` | `aurora-silicon/mesa` | `mesa-overlay-<sha12>-fc<44\|45>-aarch64.tar.zst` (Aurora AGX Gallium + Borealis Vulkan, `/usr` prefix, release, `b_ndebug=true`), `build-info.txt`, `SHA256SUMS` |
+| `fex` | `aurora-silicon/fex` | `libarm64ecfex.dll`, `libwow64fex.dll`, `libarm64ecfex.so`, `libwow64fex.so`, `fex-wine-<sha12>-aarch64.tar.zst` (plus optional native ARM64 unit tests), `build-info.txt`, `SHA256SUMS` |
 
 Inputs:
 
@@ -20,8 +21,11 @@ Inputs:
   configuration) or any make config targets, such as `defconfig asahi.config`.
   Mesa: the Fedora release to build in, `44` (default) or `45`. The Mac's Fedora
   release must match, because the overlay links that release's LLVM.
+  FEX: `wine` (default: ARM64EC + WOW64 Wine DLLs and UnixLib `.so`), `wine-test`
+  (Wine kit plus native ARM64 `api_tests` and `fexcore_apitests`), or `test`
+  (native ARM64 unit tests only).
 - `extra`: kernel: extra make variables (`KEY=VALUE`); Mesa: extra meson
-  options (`-Dname=value`).
+  options (`-Dname=value`); FEX: extra CMake options (`-DNAME=VALUE`).
 - `runner` selects GitHub-hosted `ubuntu-24.04-arm` by default. Select
   `namespace-profile-linux-arm64-8x16` when the Namespace app is enabled for
   this repository. Both use the same toolchain and compiler caches.

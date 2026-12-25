@@ -11,10 +11,10 @@ on:
       target:
         description: 'What to build'
         type: choice
-        options: [kernel, mesa]
+        options: [kernel, mesa, fex]
         default: kernel
       repo:
-        description: 'Source repository (owner/name); empty = aurora-silicon/linux or aurora-silicon/mesa'
+        description: 'Source repository (owner/name); empty = aurora-silicon/linux, aurora-silicon/mesa, or aurora-silicon/fex'
         type: string
         default: ''
       ref:
@@ -22,11 +22,11 @@ on:
         type: string
         required: true
       config:
-        description: 'kernel: "fleet" (aurora_defconfig + asahi.config) or make config targets, e.g. "defconfig asahi.config"; mesa: Fedora release (44 or 45)'
+        description: 'kernel: "fleet" or make config targets; mesa: Fedora release (44 or 45); fex: "wine" (default), "wine-test", or "test"'
         type: string
         default: ''
       extra:
-        description: 'kernel: extra make variables (KEY=VALUE ...); mesa: extra meson -D options'
+        description: 'kernel: extra make variables (KEY=VALUE ...); mesa: extra meson -D options; fex: extra cmake -D options'
         type: string
         default: ''
       runner:
@@ -49,6 +49,8 @@ env:
   # .github/workflows/kernel-release.yml overrides them with its own pins.
   LLVM_VERSION: '22.1.6'
   LLVM_SHA256: 'b67817634e8e1c2632dfc056af14d61b94f8e6502f4e557560eea227aa22ce37'
+  LLVM_MINGW_VERSION: '20261215'
+  LLVM_MINGW_SHA256: '8285046ceb5fb848bcdb8db2bdaef075725453b128ab339f8d4498140dd62eb5'
   RUST_VERSION: '1.97.1'
   BINDGEN_VERSION: '0.73.2'
   PAHOLE_VERSION: 'v1.31'
@@ -383,5 +385,237 @@ jobs:
         with:
           name: mesa-${{ env.sha }}-${{ github.run_id }}
           path: dist/
+          retention-days: 7
+          compression-level: 0
+
+  fex:
+    if: inputs.target == 'fex'
+    runs-on: ${{ vars.AURORA_NAMESPACE_CI == 'on' && inputs.runner == 'namespace-profile-linux-arm64-8x16' && 'namespace-profile-linux-arm64-8x16' || 'ubuntu-24.04-arm' }}
+    timeout-minutes: 120
+    env:
+      SRC_REPO: ${{ inputs.repo != '' && inputs.repo || 'aurora-silicon/fex' }}
+      RUNNER_LABEL: ${{ inputs.runner }}
+    steps:
+      - name: Check the inputs
+        run: |
+          case "$RUNNER_LABEL" in
+            ubuntu-24.04-arm|namespace-profile-linux-arm64-8x16) ;;
+            *) echo "::error::unsupported Arm64 runner"; exit 1 ;;
+          esac
+          [[ "$SRC_REPO" =~ ^aurora-silicon/[A-Za-z0-9._-]+$ ]] || { echo "::error::only aurora-silicon repositories"; exit 1; }
+
+      - name: Check out the source
+        uses: actions/checkout@v4
+        with:
+          repository: ${{ env.SRC_REPO }}
+          ref: ${{ inputs.ref }}
+          path: src
+          fetch-depth: 1
+          submodules: recursive
+          persist-credentials: false
+
+      # Builds of all commits share this cache. Only commits of the source
+      # repository add to it.
+      - name: Check that the commit is on a branch of the source repository
+        id: origin
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          SOURCE: ${{ env.SRC_REPO }}
+          TRUNK: main
+        run: |
+          set -euo pipefail
+          commit=$(git -c safe.directory='*' -C src rev-parse HEAD) python3 - <<'PY' | tee -a "$GITHUB_OUTPUT"
+          import json, os, sys, urllib.request
+          def api(path):
+              request = urllib.request.Request(
+                  f"{os.environ['GITHUB_API_URL']}/repos/{os.environ['SOURCE']}/{path}",
+                  headers={"Authorization": "Bearer " + os.environ["GH_TOKEN"]})
+              with urllib.request.urlopen(request, timeout=30) as reply:
+                  return json.load(reply)
+          commit, own = os.environ["commit"], False
+          try:
+              own = bool(api(f"commits/{commit}/branches-where-head")) or api(
+                  f"compare/{os.environ['TRUNK']}...{commit}?per_page=1")["status"] in ("behind", "identical")
+          except (OSError, ValueError, KeyError) as error:
+              print(f"Not saving the compiler cache: {error}", file=sys.stderr)
+          print("own=" + str(own).lower())
+          PY
+
+      - name: Install build dependencies
+        run: |
+          sudo apt-get update -o Acquire::Retries=3
+          sudo apt-get install -y --no-install-recommends -o Acquire::Retries=3 \
+            cmake ninja-build ccache clang lld llvm pkg-config python3 xz-utils zstd tar
+
+      - name: Pick the toolchain and compiler cache
+        run: |
+          set -euo pipefail
+          echo "TC=$HOME/tc-fex" >> "$GITHUB_ENV"
+          echo "CCACHE_DIR=$HOME/.ccache" >> "$GITHUB_ENV"
+          echo "CCACHE_NAMESPACE=cloud-build-fex" >> "$GITHUB_ENV"
+          echo "CCACHE_BASEDIR=$GITHUB_WORKSPACE/src" >> "$GITHUB_ENV"
+          echo "CCACHE_NOHASHDIR=1" >> "$GITHUB_ENV"
+          echo "CCACHE_COMPILERCHECK=content" >> "$GITHUB_ENV"
+          echo "CCACHE_SLOPPINESS=time_macros,file_macro,locale,pch_defines,include_file_ctime,include_file_mtime" >> "$GITHUB_ENV"
+          echo "CCACHE_MAXSIZE=3G" >> "$GITHUB_ENV"
+
+      - name: Restore the toolchain cache
+        id: tc-cache
+        uses: actions/cache/restore@0057852bfaa89a56745cba8c7296529d2fc39830
+        with:
+          path: ~/tc-fex
+          key: tc-fex-${{ runner.arch }}-llvm-mingw-${{ env.LLVM_MINGW_VERSION }}-${{ env.LLVM_MINGW_SHA256 }}-1
+
+      - name: Restore the compiler cache
+        id: objects
+        uses: actions/cache/restore@0057852bfaa89a56745cba8c7296529d2fc39830
+        with:
+          path: ~/.ccache
+          key: ccache-fex-${{ runner.arch }}-${{ env.LLVM_MINGW_VERSION }}-${{ github.run_id }}
+          restore-keys: ccache-fex-${{ runner.arch }}-${{ env.LLVM_MINGW_VERSION }}-
+
+      - name: Install llvm-mingw
+        if: steps.tc-cache.outputs.cache-hit != 'true'
+        run: |
+          set -euo pipefail
+          tc="$TC"; scratch="$(mktemp -d "$RUNNER_TEMP/tc.XXXXXX")"
+          mkdir -p "$tc/llvm-mingw"
+          curl -fsSL --retry 3 -o "$scratch/llvm-mingw.tar.xz" \
+            "https://github.com/mstorsjo/llvm-mingw/releases/download/$LLVM_MINGW_VERSION/llvm-mingw-$LLVM_MINGW_VERSION-ucrt-ubuntu-22.04-aarch64.tar.xz"
+          printf '%s  %s\n' "$LLVM_MINGW_SHA256" "$scratch/llvm-mingw.tar.xz" | sha256sum -c -
+          tar -xJf "$scratch/llvm-mingw.tar.xz" -C "$tc/llvm-mingw" --strip-components=1
+          rm -rf "$scratch"
+
+      # Before the build, so the saved tree is the one installed above.
+      - name: Save the toolchain cache
+        if: steps.tc-cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@0057852bfaa89a56745cba8c7296529d2fc39830
+        with:
+          path: ~/tc-fex
+          key: ${{ steps.tc-cache.outputs.cache-primary-key }}
+
+      - name: Build
+        env:
+          CONFIG: ${{ inputs.config }}
+          EXTRA: ${{ inputs.extra }}
+        run: |
+          set -euo pipefail
+          sha=$(git -C src rev-parse HEAD)
+          echo "sha=$sha" >> "$GITHUB_ENV"
+          MODE="${CONFIG:-wine}"
+          case "$MODE" in
+            wine|wine-test|test) ;;
+            *) echo "::error::bad fex config $MODE (expected wine, wine-test, or test)"; exit 1 ;;
+          esac
+          read -ra opts <<< "$EXTRA"
+          for o in ${opts[@]+"${opts[@]}"}; do
+            [[ "$o" =~ ^-D[A-Za-z0-9_]+=[A-Za-z0-9_.,/+-]*$ ]] || { echo "::error::bad cmake option $o"; exit 1; }
+          done
+
+          O="$RUNNER_TEMP/out"; D="$RUNNER_TEMP/dist"; STAGE="$RUNNER_TEMP/stage"
+          mkdir -p "$O" "$D" "$STAGE"
+
+          t0=$SECONDS
+          if [[ "$MODE" == wine || "$MODE" == wine-test ]]; then
+            for target in arm64ec wow64; do
+              case "$target" in
+                arm64ec) triple=arm64ec-w64-mingw32 ;;
+                wow64) triple=aarch64-w64-mingw32 ;;
+              esac
+              PATH="$TC/llvm-mingw/bin:$PATH" cmake -S src -B "$O/$target" -G Ninja \
+                -DCMAKE_BUILD_TYPE=Release \
+                -DCMAKE_TOOLCHAIN_FILE="$PWD/src/Data/CMake/toolchain_mingw.cmake" \
+                -DMINGW_TRIPLE="$triple" \
+                -DCMAKE_C_COMPILER_LAUNCHER=ccache \
+                -DCMAKE_CXX_COMPILER_LAUNCHER=ccache \
+                -DCMAKE_INSTALL_PREFIX=/usr \
+                -DCMAKE_INSTALL_LIBDIR=/usr/lib/wine/aarch64-windows \
+                -DENABLE_LTO=False \
+                -DENABLE_ASSERTIONS=False \
+                -DENABLE_JEMALLOC_GLIBC_ALLOC=False \
+                -DBUILD_TESTING=False \
+                -DTUNE_ARCH=generic \
+                -DTUNE_CPU=none \
+                -DRANGES_NATIVE=OFF \
+                ${opts[@]+"${opts[@]}"}
+              PATH="$TC/llvm-mingw/bin:$PATH" cmake --build "$O/$target" -j"$(nproc)"
+              PATH="$TC/llvm-mingw/bin:$PATH" DESTDIR="$STAGE" cmake --build "$O/$target" -t install
+            done
+
+            cmake -S src/Source/Windows/UnixLib -B "$O/unixlib" -G Ninja \
+              -DCMAKE_BUILD_TYPE=Release \
+              -DCMAKE_C_COMPILER=/usr/bin/clang \
+              -DCMAKE_CXX_COMPILER=/usr/bin/clang++ \
+              -DCMAKE_C_COMPILER_LAUNCHER=ccache \
+              -DCMAKE_CXX_COMPILER_LAUNCHER=ccache \
+              -DCMAKE_INSTALL_PREFIX=/usr \
+              -DCMAKE_INSTALL_LIBDIR=/usr/lib/wine/aarch64-unix
+            cmake --build "$O/unixlib" -j"$(nproc)"
+            DESTDIR="$STAGE" cmake --build "$O/unixlib" -t install
+
+            cp "$STAGE/usr/lib/wine/aarch64-windows/libarm64ecfex.dll" \
+               "$STAGE/usr/lib/wine/aarch64-windows/libwow64fex.dll" \
+               "$STAGE/usr/lib/wine/aarch64-unix/libarm64ecfex.so" \
+               "$STAGE/usr/lib/wine/aarch64-unix/libwow64fex.so" \
+               "$D/"
+            tar --zstd -C "$STAGE" -cf "$D/fex-wine-${sha:0:12}-aarch64.tar.zst" .
+          fi
+
+          if [[ "$MODE" == wine-test || "$MODE" == test ]]; then
+            cmake -S src -B "$O/test" -G Ninja \
+              -DCMAKE_BUILD_TYPE=RelWithDebInfo \
+              -DCMAKE_C_COMPILER=/usr/bin/clang \
+              -DCMAKE_CXX_COMPILER=/usr/bin/clang++ \
+              -DCMAKE_C_COMPILER_LAUNCHER=ccache \
+              -DCMAKE_CXX_COMPILER_LAUNCHER=ccache \
+              -DENABLE_LTO=False \
+              -DENABLE_ASSERTIONS=True \
+              -DENABLE_VIXL_DISASSEMBLER=True \
+              -DBUILD_TESTING=True \
+              -DBUILD_FEX_LINUX_TESTS=False \
+              -DBUILD_THUNKS=False \
+              -DTUNE_ARCH=generic \
+              -DTUNE_CPU=none \
+              ${opts[@]+"${opts[@]}"}
+            cmake --build "$O/test" -j"$(nproc)" --target FEXServer
+            cmake --build "$O/test" -j"$(nproc)" --target api_tests fexcore_apitests 2>&1 | tee "$D/test-output.txt"
+          fi
+
+          echo "compile: $((SECONDS - t0)) s on $(nproc) CPUs"
+          unixlib_max=$(python3 - <<'PY'
+          import re
+          text = open("src/Source/Windows/UnixLib/FEXUnixLib.h").read()
+          m = re.search(r"enum class FEXUnixLibFunctions[^{]*\{([^}]*)\}", text, re.S)
+          entries = [line.split(",")[0].split("=")[0].strip()
+                     for line in (m.group(1).splitlines() if m else [])
+                     if line.strip() and not line.strip().startswith("//")]
+          print(entries.index("MAX") if "MAX" in entries else -1)
+          PY
+          )
+          {
+            echo "repo=$SRC_REPO"
+            echo "sha=$sha"
+            echo "config=$MODE"
+            echo "extra=$EXTRA"
+            echo "llvm-mingw=$LLVM_MINGW_VERSION"
+            echo "unixlib_max=$unixlib_max"
+            echo "runner=$RUNNER_LABEL ($(nproc) CPUs)"
+            echo "run=$GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID"
+          } > "$D/build-info.txt"
+          (cd "$D" && sha256sum -- * > SHA256SUMS)
+          cat "$D/build-info.txt"; ls -lh "$D"; ccache -s | head -20 || true
+
+      - name: Save the compiler cache
+        if: steps.origin.outputs.own == 'true'
+        uses: actions/cache/save@0057852bfaa89a56745cba8c7296529d2fc39830
+        with:
+          path: ~/.ccache
+          key: ${{ steps.objects.outputs.cache-primary-key }}
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: fex-${{ env.sha }}-${{ github.run_id }}
+          path: ${{ runner.temp }}/dist/
           retention-days: 7
           compression-level: 0
