@@ -25,10 +25,14 @@ Inputs:
   FEX: `wine` (default: ARM64EC + WOW64 Wine DLLs and UnixLib `.so`), `wine-test`
   (Wine kit plus native ARM64 `api_tests` and `fexcore_apitests`), or `test`
   (native ARM64 unit tests only).
-  Wine: `ntdll` (default: ARM64 Unix `dlls/ntdll/ntdll.so`).
+  Wine: `ntdll` (default: ARM64 Unix `dlls/ntdll/ntdll.so` from
+  `aurora-silicon/wine`) or `ge-proton11-9` (exact `Aurora-Proton11-9`
+  ABI-matching `dlls/ntdll/ntdll.so` using `proton/` patches from
+  `aurora-silicon/aurora-steam-native`).
 - `extra`: kernel: extra make variables (`KEY=VALUE`); Mesa: extra meson
   options (`-Dname=value`); FEX: extra CMake options (`-DNAME=VALUE`); Wine:
-  extra `./configure` options (`--with-*`/`--without-*`/`--enable-*`/`--disable-*`).
+  extra `./configure` options (`ntdll`) or extra `proton/*.patch` filenames
+  (`ge-proton11-9`).
 - `runner` selects GitHub-hosted `ubuntu-24.04-arm` by default. Select
   `namespace-profile-linux-arm64-8x16` when the Namespace app is enabled for
   this repository. Both use the same toolchain and compiler caches.
