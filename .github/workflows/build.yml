@@ -446,7 +446,7 @@ jobs:
         run: |
           sudo apt-get update -o Acquire::Retries=3
           sudo apt-get install -y --no-install-recommends -o Acquire::Retries=3 \
-            cmake ninja-build ccache clang lld llvm pkg-config python3 xz-utils zstd tar
+            cmake ninja-build ccache clang lld llvm nasm pkg-config python3 xz-utils zstd tar
 
       - name: Pick the toolchain and compiler cache
         run: |
@@ -579,9 +579,11 @@ jobs:
               -DTUNE_ARCH=generic \
               -DTUNE_CPU=none \
               ${opts[@]+"${opts[@]}"}
-            cmake --build "$O/test" -j"$(nproc)"
+            mapfile -t core_tests < <(ninja -C "$O/test" -t targets all | awk -F: '/^FEXCore_Tests_[^/]+$/ {print $1}')
+            cmake --build "$O/test" -j"$(nproc)" --target FEXServer "${core_tests[@]}"
+            cmake --build "$O/test" -j"$(nproc)" --target api_tests 2>&1 | tee "$D/test-output.txt"
             ctest --test-dir "$O/test" --output-on-failure --timeout 302 -j"$(nproc)" \
-              -R '\.(APITest|FEXCore_Tests)$' 2>&1 | tee "$D/test-output.txt"
+              -R '\.FEXCore_Tests$' 2>&1 | tee -a "$D/test-output.txt"
           fi
 
           echo "compile: $((SECONDS - t0)) s on $(nproc) CPUs"
