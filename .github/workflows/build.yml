@@ -735,7 +735,7 @@ jobs:
         uses: actions/cache/restore@0057852bfaa89a56745cba8c7296529d2fc39830
         with:
           path: ~/tc-wine
-          key: tc-wine-ge11-9-981e2f0b-6cc805ea-44e93652-1
+          key: tc-wine-ge11-9-981e2f0b-6cc805ea-44e93652-2
 
       - name: Fetch GE-Proton11-9 upstream tarballs
         if: inputs.config == 'ge-proton11-9' && steps.ge-src-cache.outputs.cache-hit != 'true'
@@ -750,6 +750,14 @@ jobs:
             "https://github.com/wine-staging/wine-staging/archive/6cc805ea57132eeaf44764e9213823c9b8d0d300.tar.gz"
           curl -fsSL --retry 3 -o "$TC/steam-native-44e93652.tar.gz" \
             "https://github.com/aurora-silicon/aurora-steam-native/archive/44e93652cd067c9ba32f9c7c5479eaf88146ebf5.tar.gz"
+          curl -fsSL --retry 3 -o "$TC/vk.xml" \
+            "https://raw.githubusercontent.com/KhronosGroup/Vulkan-Docs/v1.4.357/xml/vk.xml"
+          curl -fsSL --retry 3 -o "$TC/video.xml" \
+            "https://raw.githubusercontent.com/KhronosGroup/Vulkan-Docs/v1.4.357/xml/video.xml"
+          printf '%s  %s\n' \
+            "264d0d7350e37d70c82407fb430d085040fc01a9a961d43dec8c2d6ed1dfd183" "$TC/vk.xml" \
+            "d018b914014c06605e367a3b929670511e6f6de2f225c405a8b5e2d912408b76" "$TC/video.xml" \
+            | sha256sum -c -
 
       - name: Save the GE-Proton11-9 source tarball cache
         if: inputs.config == 'ge-proton11-9' && steps.ge-src-cache.outputs.cache-hit != 'true'
@@ -790,13 +798,22 @@ jobs:
               [[ "$o" =~ ^--(with|without|enable|disable)-[A-Za-z0-9._=-]+$ ]] || { echo "::error::bad configure option $o"; exit 1; }
             done
             WINE_SRC="$GITHUB_WORKSPACE/src"
-            (cd "$WINE_SRC" && autoconf)
+            (
+              cd "$WINE_SRC"
+              perl tools/make_requests
+              perl tools/make_specfiles
+              if [[ -f dlls/winevulkan/vk.xml && -f dlls/winevulkan/video.xml ]]; then
+                (cd dlls/winevulkan && python3 make_vulkan -x vk.xml -X video.xml)
+              fi
+              autoreconf -if
+            )
             (
               cd "$O"
               "$WINE_SRC/configure" \
                 --enable-archs=aarch64 \
                 --disable-tests \
                 --without-x \
+                --without-wayland \
                 --without-freetype \
                 --without-fontconfig \
                 CC="ccache gcc" \
@@ -870,6 +887,7 @@ jobs:
             done
             perl tools/make_requests
             perl tools/make_specfiles
+            (cd dlls/winevulkan && python3 make_vulkan -x "$TC/vk.xml" -X "$TC/video.xml")
             autoreconf -if
             (
               cd "$O"
@@ -877,6 +895,7 @@ jobs:
                 --enable-archs=aarch64 \
                 --disable-tests \
                 --without-x \
+                --without-wayland \
                 --without-freetype \
                 --without-fontconfig \
                 CC="ccache gcc"
