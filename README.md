@@ -12,6 +12,7 @@ a read-only token.
 | `kernel` | `aurora-silicon/linux` | `Image-<krel>.gz`, `modules-<krel>.tar.zst`, `dtbs-<krel>.tar.zst`, `config-`, `System.map-`, `Module.symvers-`, `build-info.txt`, `SHA256SUMS` |
 | `mesa` | `aurora-silicon/mesa` | `mesa-overlay-<sha12>-fc<44\|45>-aarch64.tar.zst` (Aurora AGX Gallium + Borealis Vulkan, `/usr` prefix, release, `b_ndebug=true`), `build-info.txt`, `SHA256SUMS` |
 | `fex` | `aurora-silicon/fex` | `libarm64ecfex.dll`, `libwow64fex.dll`, `libarm64ecfex.so`, `libwow64fex.so`, `fex-wine-<sha12>-aarch64.tar.zst` (plus optional native ARM64 unit tests), `build-info.txt`, `SHA256SUMS` |
+| `wine` | `aurora-silicon/wine` | `ntdll.so` (ARM64 Unix library), `build-info.txt`, `SHA256SUMS` |
 
 Inputs:
 
@@ -24,8 +25,14 @@ Inputs:
   FEX: `wine` (default: ARM64EC + WOW64 Wine DLLs and UnixLib `.so`), `wine-test`
   (Wine kit plus native ARM64 `api_tests` and `fexcore_apitests`), or `test`
   (native ARM64 unit tests only).
+  Wine: `ntdll` (default: ARM64 Unix `dlls/ntdll/ntdll.so` from
+  `aurora-silicon/wine`) or `ge-proton11-9` (exact `Aurora-Proton11-9`
+  ABI-matching `dlls/ntdll/ntdll.so` using `proton/` patches from
+  `aurora-silicon/aurora-steam-native`).
 - `extra`: kernel: extra make variables (`KEY=VALUE`); Mesa: extra meson
-  options (`-Dname=value`); FEX: extra CMake options (`-DNAME=VALUE`).
+  options (`-Dname=value`); FEX: extra CMake options (`-DNAME=VALUE`); Wine:
+  extra `./configure` options (`ntdll`) or extra `proton/*.patch` filenames
+  (`ge-proton11-9`).
 - `runner` selects GitHub-hosted `ubuntu-24.04-arm` by default. Select
   `namespace-profile-linux-arm64-8x16` when the Namespace app is enabled for
   this repository. Both use the same toolchain and compiler caches.

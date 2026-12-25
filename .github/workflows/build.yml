@@ -11,10 +11,10 @@ on:
       target:
         description: 'What to build'
         type: choice
-        options: [kernel, mesa, fex]
+        options: [kernel, mesa, fex, wine]
         default: kernel
       repo:
-        description: 'Source repository (owner/name); empty = aurora-silicon/linux, aurora-silicon/mesa, or aurora-silicon/fex'
+        description: 'Source repository (owner/name); empty = aurora-silicon/linux, aurora-silicon/mesa, aurora-silicon/fex, or aurora-silicon/wine'
         type: string
         default: ''
       ref:
@@ -22,11 +22,11 @@ on:
         type: string
         required: true
       config:
-        description: 'kernel: "fleet" or make config targets; mesa: Fedora release (44 or 45); fex: "wine" (default), "wine-test", or "test"'
+        description: 'kernel: "fleet" or make config targets; mesa: Fedora release (44 or 45); fex: "wine" (default), "wine-test", or "test"; wine: "ntdll" (default) or "ge-proton11-9"'
         type: string
         default: ''
       extra:
-        description: 'kernel: extra make variables (KEY=VALUE ...); mesa: extra meson -D options; fex: extra cmake -D options'
+        description: 'kernel: extra make variables (KEY=VALUE ...); mesa: extra meson -D options; fex: extra cmake -D options; wine: extra configure options (ntdll) or extra proton patch filenames (ge-proton11-9)'
         type: string
         default: ''
       runner:
@@ -646,6 +646,271 @@ jobs:
       - uses: actions/upload-artifact@v4
         with:
           name: fex-${{ env.sha }}-${{ github.run_id }}
+          path: ${{ runner.temp }}/dist/
+          retention-days: 7
+          compression-level: 0
+
+  wine:
+    if: inputs.target == 'wine'
+    runs-on: ${{ vars.AURORA_NAMESPACE_CI == 'on' && inputs.runner == 'namespace-profile-linux-arm64-8x16' && 'namespace-profile-linux-arm64-8x16' || 'ubuntu-24.04-arm' }}
+    timeout-minutes: 45
+    env:
+      SRC_REPO: ${{ inputs.repo != '' && inputs.repo || (inputs.config == 'ge-proton11-9' && 'aurora-silicon/aurora-steam-native' || 'aurora-silicon/wine') }}
+      RUNNER_LABEL: ${{ inputs.runner }}
+    steps:
+      - name: Check the inputs
+        run: |
+          case "$RUNNER_LABEL" in
+            ubuntu-24.04-arm|namespace-profile-linux-arm64-8x16) ;;
+            *) echo "::error::unsupported Arm64 runner"; exit 1 ;;
+          esac
+          [[ "$SRC_REPO" =~ ^aurora-silicon/[A-Za-z0-9._-]+$ ]] || { echo "::error::only aurora-silicon repositories"; exit 1; }
+
+      - name: Check out the source
+        uses: actions/checkout@v4
+        with:
+          repository: ${{ env.SRC_REPO }}
+          ref: ${{ inputs.ref }}
+          path: src
+          fetch-depth: 1
+          persist-credentials: false
+
+      - name: Check that the commit is on a branch of the source repository
+        id: origin
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          SOURCE: ${{ env.SRC_REPO }}
+          TRUNK: main
+        run: |
+          set -euo pipefail
+          commit=$(git -c safe.directory='*' -C src rev-parse HEAD) python3 - <<'PY' | tee -a "$GITHUB_OUTPUT"
+          import json, os, sys, urllib.request
+          def api(path):
+              request = urllib.request.Request(
+                  f"{os.environ['GITHUB_API_URL']}/repos/{os.environ['SOURCE']}/{path}",
+                  headers={"Authorization": "Bearer " + os.environ["GH_TOKEN"]})
+              with urllib.request.urlopen(request, timeout=30) as reply:
+                  return json.load(reply)
+          commit, own = os.environ["commit"], False
+          try:
+              own = bool(api(f"commits/{commit}/branches-where-head")) or api(
+                  f"compare/{os.environ['TRUNK']}...{commit}?per_page=1")["status"] in ("behind", "identical")
+          except (OSError, ValueError, KeyError) as error:
+              print(f"Not saving the compiler cache: {error}", file=sys.stderr)
+          print("own=" + str(own).lower())
+          PY
+
+      - name: Check out fedora-aurora patches (ge-proton11-9)
+        if: inputs.config == 'ge-proton11-9'
+        uses: actions/checkout@v4
+        with:
+          repository: aurora-silicon/fedora-aurora
+          ref: main
+          path: fedora-aurora
+          fetch-depth: 1
+          persist-credentials: false
+
+      - name: Install build dependencies
+        run: |
+          sudo apt-get update -o Acquire::Retries=3
+          sudo apt-get install -y --no-install-recommends -o Acquire::Retries=3 \
+            autoconf bison ccache clang flex gawk gcc lld llvm make patch perl pkg-config python3 binutils curl tar gzip
+
+      - name: Pick the compiler cache
+        run: |
+          set -euo pipefail
+          echo "TC=$HOME/tc-wine" >> "$GITHUB_ENV"
+          echo "CCACHE_DIR=$HOME/.ccache" >> "$GITHUB_ENV"
+          echo "CCACHE_NAMESPACE=cloud-build-wine" >> "$GITHUB_ENV"
+          echo "CCACHE_BASEDIR=${{ inputs.config == 'ge-proton11-9' && runner.temp || format('{0}/src', github.workspace) }}" >> "$GITHUB_ENV"
+          echo "CCACHE_NOHASHDIR=1" >> "$GITHUB_ENV"
+          echo "CCACHE_COMPILERCHECK=content" >> "$GITHUB_ENV"
+          echo "CCACHE_SLOPPINESS=time_macros,file_macro,locale,pch_defines,include_file_ctime,include_file_mtime" >> "$GITHUB_ENV"
+          echo "CCACHE_MAXSIZE=1G" >> "$GITHUB_ENV"
+
+      - name: Restore the GE-Proton11-9 source tarball cache
+        if: inputs.config == 'ge-proton11-9'
+        id: ge-src-cache
+        uses: actions/cache/restore@0057852bfaa89a56745cba8c7296529d2fc39830
+        with:
+          path: ~/tc-wine
+          key: tc-wine-ge11-9-981e2f0b-6cc805ea-44e93652-1
+
+      - name: Fetch GE-Proton11-9 upstream tarballs
+        if: inputs.config == 'ge-proton11-9' && steps.ge-src-cache.outputs.cache-hit != 'true'
+        run: |
+          set -euo pipefail
+          mkdir -p "$TC"
+          curl -fsSL --retry 3 -o "$TC/wine-981e2f0b.tar.gz" \
+            "https://github.com/ValveSoftware/wine/archive/981e2f0b9007fd70a6e0ed6119cb18f4164e26f9.tar.gz"
+          curl -fsSL --retry 3 -o "$TC/GE-Proton11-9.tar.gz" \
+            "https://github.com/GloriousEggroll/proton-ge-custom/archive/refs/tags/GE-Proton11-9.tar.gz"
+          curl -fsSL --retry 3 -o "$TC/staging-6cc805ea.tar.gz" \
+            "https://github.com/wine-staging/wine-staging/archive/6cc805ea57132eeaf44764e9213823c9b8d0d300.tar.gz"
+          curl -fsSL --retry 3 -o "$TC/steam-native-44e93652.tar.gz" \
+            "https://github.com/aurora-silicon/aurora-steam-native/archive/44e93652cd067c9ba32f9c7c5479eaf88146ebf5.tar.gz"
+
+      - name: Save the GE-Proton11-9 source tarball cache
+        if: inputs.config == 'ge-proton11-9' && steps.ge-src-cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@0057852bfaa89a56745cba8c7296529d2fc39830
+        with:
+          path: ~/tc-wine
+          key: ${{ steps.ge-src-cache.outputs.cache-primary-key }}
+
+      - name: Restore the compiler cache
+        id: objects
+        uses: actions/cache/restore@0057852bfaa89a56745cba8c7296529d2fc39830
+        with:
+          path: ~/.ccache
+          key: ccache-wine-${{ runner.arch }}-${{ inputs.config || 'ntdll' }}-${{ github.run_id }}
+          restore-keys: ccache-wine-${{ runner.arch }}-${{ inputs.config || 'ntdll' }}-
+
+      - name: Build
+        env:
+          CONFIG: ${{ inputs.config }}
+          EXTRA: ${{ inputs.extra }}
+        run: |
+          set -euo pipefail
+          sha=$(git -C src rev-parse HEAD)
+          echo "sha=$sha" >> "$GITHUB_ENV"
+          MODE="${CONFIG:-ntdll}"
+          case "$MODE" in
+            ntdll|ge-proton11-9) ;;
+            *) echo "::error::bad wine config $MODE (expected ntdll or ge-proton11-9)"; exit 1 ;;
+          esac
+
+          O="$RUNNER_TEMP/out"; D="$RUNNER_TEMP/dist"
+          mkdir -p "$O" "$D"
+          t0=$SECONDS
+
+          if [[ "$MODE" == ntdll ]]; then
+            read -ra opts <<< "$EXTRA"
+            for o in ${opts[@]+"${opts[@]}"}; do
+              [[ "$o" =~ ^--(with|without|enable|disable)-[A-Za-z0-9._=-]+$ ]] || { echo "::error::bad configure option $o"; exit 1; }
+            done
+            WINE_SRC="$GITHUB_WORKSPACE/src"
+            (cd "$WINE_SRC" && autoconf)
+            (
+              cd "$O"
+              "$WINE_SRC/configure" \
+                --enable-archs=aarch64 \
+                --disable-tests \
+                --without-x \
+                --without-freetype \
+                --without-fontconfig \
+                CC="ccache gcc" \
+                ${opts[@]+"${opts[@]}"}
+              make -j"$(nproc)" dlls/ntdll/ntdll.so
+            )
+          else
+            # Build exact Aurora-Proton11-9 ABI-matching ntdll.so using src/proton/ patches
+            # from aurora-silicon/aurora-steam-native at the requested ref.
+            read -ra extra_patches <<< "$EXTRA"
+            for p in ${extra_patches[@]+"${extra_patches[@]}"}; do
+              [[ "$p" =~ ^[A-Za-z0-9._/-]+\.patch$ && "$p" != *..* ]] || { echo "::error::bad patch name $p"; exit 1; }
+            done
+
+            WORK="$RUNNER_TEMP/ge-work"
+            PROTON_PATCHES="$RUNNER_TEMP/proton-patches"
+            mkdir -p "$WORK/ge/wine" "$WORK/ge/wine-staging" "$PROTON_PATCHES"
+            cp -a "$GITHUB_WORKSPACE/src/proton/." "$PROTON_PATCHES/"
+            for p in wine-arm64-slim-syscall-dispatcher.patch ge-proton11-9/wine-arm64-futex-queue-fast-wake.patch; do
+              tar -xzf "$TC/steam-native-44e93652.tar.gz" -C "$PROTON_PATCHES" --strip-components=2 \
+                "aurora-steam-native-44e93652cd067c9ba32f9c7c5479eaf88146ebf5/proton/$p"
+            done
+            tar -xzf "$TC/GE-Proton11-9.tar.gz" -C "$WORK/ge" --strip-components=1
+            tar -xzf "$TC/wine-981e2f0b.tar.gz" -C "$WORK/ge/wine" --strip-components=1
+            tar -xzf "$TC/staging-6cc805ea.tar.gz" -C "$WORK/ge/wine-staging" --strip-components=1
+
+            FA="$GITHUB_WORKSPACE/fedora-aurora/packages/aurora-proton"
+            python3 - "$WORK/ge" "$FA/e813ca5771658b00875924ab88d525322e50d39f.patch" <<'PY'
+          from pathlib import Path
+          import sys
+          root = Path(sys.argv[1])
+          apply = root / 'wine-staging/patches/gitapply.sh'
+          text = apply.read_text()
+          assert '|+|-' in text and text.count('nogit=0') == 1
+          apply.write_text(text.replace('|+|-', '|[+]|-').replace('nogit=0', 'nogit=1'))
+          text = (root / 'patches/protonprep-valve-staging.sh').read_text()
+          begin, end = '### (2) WINE PATCHING ###', '### END WINE PATCHING ###'
+          assert text.count(begin) == text.count(end) == 1
+          body = text[text.index(begin):text.index(end) + len(end)]
+          body = '\n'.join(line for line in body.splitlines()
+                           if not line.strip().startswith(('git reset --hard HEAD', 'git clean -xdf')))
+          revert = 'git revert --no-commit e813ca5771658b00875924ab88d525322e50d39f'
+          assert body.count(revert) == 1
+          body = body.replace(revert, 'patch -Rp1 < "$AURORA_RESTORE_CONFIGURE"')
+          (root / 'prepare-wine.sh').write_text('\n'.join(text.splitlines()[:14]) + '\n' + body + '\n')
+          PY
+            export AURORA_RESTORE_CONFIGURE="$FA/e813ca5771658b00875924ab88d525322e50d39f.patch"
+            (cd "$WORK/ge/wineopenxr" && patch -Np1 < ../patches/wineopenxr/wineopenxr_decouple.patch)
+            (cd "$WORK/ge" && bash -e prepare-wine.sh)
+
+            WINE_SRC="$WORK/ge/wine"
+            cd "$WINE_SRC"
+            patch -Np1 < "$FA/wine-sve-guard.patch"
+            patch -Np1 < "$FA/wine-pulse-cap-8ch.patch"
+            patch -Np1 -F0 --no-backup-if-mismatch < "$PROTON_PATCHES/wine-win32u-vulkan-vr-ext-null-guard.patch"
+            base_patches=(
+              wine-arm64-yield-spin-backoff.patch
+              wine-win32u-message-poll-yield.patch
+              wine-share-unaligned-image-sections.patch
+              wine-arm64-alert-futex.patch
+              wine-arm64-alert-adaptive-spin.patch
+              wine-arm64-slim-syscall-dispatcher.patch
+              wine-ntdll-virtual-query-seqlock.patch
+              wine-uninterrupted-section-abort.patch
+              wine-arm64-el0-qpc.patch
+              ge-proton11-9/wine-arm64-futex-queue-fast-wake.patch
+              wine-ntdll-unwind-seqlock-cache.patch
+            )
+            for fix in "${base_patches[@]}" ${extra_patches[@]+"${extra_patches[@]}"}; do
+              patch -Np1 -F0 --no-backup-if-mismatch < "$PROTON_PATCHES/$fix"
+            done
+            perl tools/make_requests
+            perl tools/make_specfiles
+            autoreconf -if
+            (
+              cd "$O"
+              "$WINE_SRC/configure" \
+                --enable-archs=aarch64 \
+                --disable-tests \
+                --without-x \
+                --without-freetype \
+                --without-fontconfig \
+                CC="ccache gcc"
+              make -j"$(nproc)" dlls/ntdll/ntdll.so
+            )
+          fi
+
+          cp "$O/dlls/ntdll/ntdll.so" "$D/ntdll.so"
+          readelf -h "$D/ntdll.so" | grep -q 'AArch64'
+          nm -D "$D/ntdll.so" | grep -q '__wine_syscall_dispatcher'
+          echo "compile: $((SECONDS - t0)) s on $(nproc) CPUs"
+          {
+            echo "repo=$SRC_REPO"
+            echo "sha=$sha"
+            echo "config=$MODE"
+            echo "extra=$EXTRA"
+            echo "version=$(cat "$WINE_SRC/VERSION" 2>/dev/null || echo unknown)"
+            echo "needed=$(readelf -d "$D/ntdll.so" | awk '/NEEDED/ {print $NF}' | tr '\n' ' ')"
+            echo "runner=$RUNNER_LABEL ($(nproc) CPUs)"
+            echo "run=$GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID"
+          } > "$D/build-info.txt"
+          (cd "$D" && sha256sum -- * > SHA256SUMS)
+          cat "$D/build-info.txt"; ls -lh "$D"; ccache -s | head -20 || true
+
+      - name: Save the compiler cache
+        if: steps.origin.outputs.own == 'true'
+        uses: actions/cache/save@0057852bfaa89a56745cba8c7296529d2fc39830
+        with:
+          path: ~/.ccache
+          key: ${{ steps.objects.outputs.cache-primary-key }}
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: wine-${{ env.sha }}-${{ github.run_id }}
           path: ${{ runner.temp }}/dist/
           retention-days: 7
           compression-level: 0
