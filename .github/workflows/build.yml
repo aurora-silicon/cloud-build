@@ -569,6 +569,7 @@ jobs:
               -DCMAKE_CXX_COMPILER=/usr/bin/clang++-20 \
               -DCMAKE_C_COMPILER_LAUNCHER=ccache \
               -DCMAKE_CXX_COMPILER_LAUNCHER=ccache \
+              -DENABLE_CCACHE=False \
               -DCMAKE_CXX_SCAN_FOR_MODULES=OFF \
               -DENABLE_LTO=False \
               -DENABLE_ASSERTIONS=True \
@@ -581,10 +582,34 @@ jobs:
               -DTUNE_CPU=none \
               ${opts[@]+"${opts[@]}"}
             mapfile -t core_tests < <(ninja -C "$O/test" -t targets all | awk -F: '/^FEXCore_Tests_[^/]+$/ {print $1}')
-            cmake --build "$O/test" -j"$(nproc)" --target FEXServer "${core_tests[@]}"
-            cmake --build "$O/test" -j"$(nproc)" --target api_tests 2>&1 | tee "$D/test-output.txt"
-            ctest --test-dir "$O/test" --output-on-failure --timeout 302 -j"$(nproc)" \
-              -R '\.FEXCore_Tests$' 2>&1 | tee -a "$D/test-output.txt"
+            if grep -q IORING_OP_EPOLL_WAIT /usr/include/linux/io_uring.h 2>/dev/null; then
+              cmake --build "$O/test" -j"$(nproc)" --target FEXServer "${core_tests[@]}"
+              cmake --build "$O/test" -j"$(nproc)" --target api_tests 2>&1 | tee "$D/test-output.txt"
+              ctest --test-dir "$O/test" --output-on-failure --timeout 302 -j"$(nproc)" \
+                -R '\.FEXCore_Tests$' 2>&1 | tee -a "$D/test-output.txt"
+            else
+              mapfile -t api_targets < <(python3 - "$O/test/build.ninja" <<'PY'
+          import re, sys
+          text = open(sys.argv[1]).read().replace("$\n", " ")
+          deps = {}
+          for m in re.finditer(r"^build ([^:\n]+):\s*[^\n]*", text, re.M):
+              outs = m.group(1).strip().split()
+              line = m.group(0)
+              for o in outs:
+                  deps[o] = line
+          api_line = deps.get("unittests/APITests/CMakeFiles/api_tests", "")
+          names = sorted(set(re.findall(r"\bBin/([A-Za-z0-9_]+)\b", api_line)))
+          for n in names:
+              rule = deps.get(f"Bin/{n}", "")
+              if "libLinuxEmulation.a" not in rule:
+                  print(n)
+          PY
+              )
+              cmake --build "$O/test" -j"$(nproc)" --target FEXServer "${api_targets[@]}" "${core_tests[@]}"
+              api_re=$(IFS='|'; echo "${api_targets[*]}")
+              ctest --test-dir "$O/test" --output-on-failure --timeout 302 -j"$(nproc)" \
+                -R "(\.(${api_re})\.APITest|\.FEXCore_Tests)$" 2>&1 | tee "$D/test-output.txt"
+            fi
           fi
 
           echo "compile: $((SECONDS - t0)) s on $(nproc) CPUs"
