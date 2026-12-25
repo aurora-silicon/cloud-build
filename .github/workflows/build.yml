@@ -446,7 +446,7 @@ jobs:
         run: |
           sudo apt-get update -o Acquire::Retries=3
           sudo apt-get install -y --no-install-recommends -o Acquire::Retries=3 \
-            cmake ninja-build ccache clang lld llvm nasm pkg-config python3 xz-utils zstd tar
+            cmake ninja-build ccache clang-20 lld lld-20 llvm-20 nasm pkg-config python3 xz-utils zstd tar
 
       - name: Pick the toolchain and compiler cache
         run: |
@@ -545,8 +545,8 @@ jobs:
 
             cmake -S src/Source/Windows/UnixLib -B "$O/unixlib" -G Ninja \
               -DCMAKE_BUILD_TYPE=Release \
-              -DCMAKE_C_COMPILER=/usr/bin/clang \
-              -DCMAKE_CXX_COMPILER=/usr/bin/clang++ \
+              -DCMAKE_C_COMPILER=/usr/bin/clang-20 \
+              -DCMAKE_CXX_COMPILER=/usr/bin/clang++-20 \
               -DCMAKE_C_COMPILER_LAUNCHER=ccache \
               -DCMAKE_CXX_COMPILER_LAUNCHER=ccache \
               -DCMAKE_INSTALL_PREFIX=/usr \
@@ -565,8 +565,8 @@ jobs:
           if [[ "$MODE" == wine-test || "$MODE" == test ]]; then
             cmake -S src -B "$O/test" -G Ninja \
               -DCMAKE_BUILD_TYPE=RelWithDebInfo \
-              -DCMAKE_C_COMPILER=/usr/bin/clang \
-              -DCMAKE_CXX_COMPILER=/usr/bin/clang++ \
+              -DCMAKE_C_COMPILER=/usr/bin/clang-20 \
+              -DCMAKE_CXX_COMPILER=/usr/bin/clang++-20 \
               -DCMAKE_C_COMPILER_LAUNCHER=ccache \
               -DCMAKE_CXX_COMPILER_LAUNCHER=ccache \
               -DENABLE_LTO=False \
